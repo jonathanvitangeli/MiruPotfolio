@@ -4,20 +4,22 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Proyectos de Miriam</title>
-  <link rel="stylesheet" href="css/portfolio.css" />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined" />
+  <meta name="description" content="Portfolio de proyectos de Miriam.">
+  <link rel="stylesheet" href="/css/sitio.css">
 </head>
 <body>
-<nav class="navbar">
-  <div class="titulo-centrado">
-    <h1 id="tituloPortfolio" style="cursor: pointer;">Proyectos de Miriam</h1>
-  </div>
-</nav>
-  <main>
-    <div class="galeria" id="galeriaVisitante"></div>
+  <header class="portada">
+    <div class="portada-texto">
+      <h1>Proyectos de Miriam</h1>
+      <a class="boton" href="#proyectos">Ver proyectos</a>
+    </div>
+    <img src="/img/patio.webp" alt="Patio de hormigón con un árbol bajo una abertura circular" width="2000" height="1334">
+  </header>
+  <main id="proyectos">
+    <p id="aviso" class="aviso" role="status">Cargando proyectos…</p>
+    <div id="grilla" class="grilla"></div>
   </main>
-
-  <script type="module" src="js/portfolio.js"></script>
+  <footer><span>Miriam</span><a href="/admin.html">Administrar</a></footer>
+  <script type="module" src="/js/inicio.js"></script>
 </body>
 </html>
-

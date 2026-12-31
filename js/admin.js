@@ -1,408 +1,238 @@
 import { supabase } from './supabaseClient.js';
+import { crear, foto, leerProyectos } from './datos.js';
 
-let proyectosGlobal = [];
-let proyectoEditando = null;
+const $ = (id) => document.getElementById(id);
+const BUCKET = 'proyectos';
+const LADO_MAXIMO = 1800;
 
-document.addEventListener('DOMContentLoaded', () => {
-  if (!sessionStorage.getItem('isAdmin')) {
-    window.location.href = 'index.html';
-    return;
-  }
+let proyectos = [];
+let editando = null; // proyecto abierto en el editor; null si es nuevo
+let fotos = [];      // [{ url }] ya subidas o [{ archivo, url }] por subir
+let arrastrado = null;
+let ocupado = false;
 
-  cargarProyectosAdmin();
-
-  const buscador = document.getElementById('buscador');
-  if (buscador) {
-    buscador.addEventListener('input', filtrarProyectos);
-  }
-
-  const form = document.getElementById('formulario');
-  if (form) {
-    form.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      await agregarProyecto();
-    });
-  }
-
-  configurarVistaPreviaImagenes('imagen', 'previewImagenes');
-  configurarVistaPreviaImagenes('editNuevasImagenes', 'previewEditImagenes');
-
-  const btnGuardarOrden = document.getElementById('btnGuardarOrden');
-  if (btnGuardarOrden) {
-    btnGuardarOrden.addEventListener('click', guardarOrdenProyectos);
-  }
-
-  window.addEventListener('beforeunload', () => {
-    sessionStorage.removeItem('isAdmin');
-  });
-});
-
-function volverAlInicio() {
-  sessionStorage.removeItem('isAdmin');
-  window.location.href = 'index.html';
+function avisar(texto, esError = false) {
+  $('estado').textContent = texto;
+  $('estado').classList.toggle('error', esError);
 }
 
-async function cargarProyectosAdmin() {
+function boton(texto, etiqueta, accion, desactivado = false) {
+  const b = crear('button', { type: 'button', className: 'enlace', textContent: texto, disabled: desactivado, onclick: accion });
+  b.setAttribute('aria-label', etiqueta);
+  return b;
+}
+
+// ---------- Sesión ----------
+
+async function entrar() {
+  const { data } = await supabase.auth.getSession();
+  if (!data.session) return verIngreso();
+  const { data: esAdmin, error } = await supabase.rpc('es_admin');
+  if (error || !esAdmin) {
+    await supabase.auth.signOut({ scope: 'local' });
+    verIngreso();
+    return avisar(error ? 'No pudimos verificar tu acceso. Probá de nuevo.' : 'Esta cuenta no tiene permiso para administrar.', true);
+  }
+  $('ingreso').hidden = true;
+  $('gestion').hidden = $('salir').hidden = false;
+  avisar('');
+  await recargar();
+}
+
+function verIngreso() {
+  $('ingreso').hidden = false;
+  $('gestion').hidden = $('salir').hidden = true;
+}
+
+$('ingreso').onsubmit = async (e) => {
+  e.preventDefault();
+  avisar('Entrando…');
+  const { error } = await supabase.auth.signInWithPassword({ email: $('email').value.trim(), password: $('clave').value });
+  if (error) {
+    return avisar(error.code === 'invalid_credentials' ? 'El email o la contraseña no coinciden.' : 'No pudimos entrar. Probá de nuevo.', true);
+  }
+  $('clave').value = '';
+  await entrar();
+};
+
+$('salir').onclick = async () => {
+  await supabase.auth.signOut({ scope: 'local' });
+  verIngreso();
+  avisar('');
+};
+
+// ---------- Lista ----------
+
+async function recargar() {
   try {
-    const { data: proyectos, error } = await supabase
-      .from('proyectos')
-      .select('*')
-      .order('created_at', { ascending: false });
-
-    if (error) throw error;
-
-    proyectosGlobal = proyectos || [];
-    renderizarProyectos(proyectosGlobal);
-  } catch (err) {
-    console.error('Error al cargar proyectos:', err);
-    alert('Error al cargar proyectos: ' + err.message);
+    proyectos = await leerProyectos();
+    pintarLista();
+  } catch (error) {
+    console.error(error);
+    avisar('No pudimos cargar los proyectos. Recargá la página.', true);
   }
 }
 
-function renderizarProyectos(lista) {
-  const galeria = document.getElementById('galeria');
-  if (!galeria) return;
+function pintarLista() {
+  const busqueda = $('buscar').value.trim().toLowerCase();
+  const visibles = proyectos.filter((p) => p.descripcion.toLowerCase().includes(busqueda));
+  const ordenable = !busqueda; // con un filtro activo las posiciones no son las reales
 
-  galeria.innerHTML = '';
-  lista.forEach((p, index) => {
-    const primeraImagen = (p.imagenes && p.imagenes.length > 0)
-      ? p.imagenes[0]
-      : 'https://via.placeholder.com/150x150?text=Sin+imagen';
-
-    const card = document.createElement('div');
-    card.className = 'card';
-    card.setAttribute('draggable', 'true');
-    card.setAttribute('data-index', index);
-    card.addEventListener('dragstart', handleDragStart);
-    card.addEventListener('dragover', handleDragOver);
-    card.addEventListener('drop', handleDrop);
-    card.addEventListener('dragend', handleDragEnd);
-
-    card.innerHTML = `
-      <h3>${p.descripcion}</h3>
-      <img src="${primeraImagen}" alt="Imagen del proyecto" onclick="verDetalle(${p.id})" style="cursor:pointer;">
-      <div class="acciones">
-        <span class="material-symbols-outlined edit-icon" onclick="abrirEditor(${p.id})">edit</span>
-        <span class="material-symbols-outlined delete-icon" onclick="eliminar(${p.id})">delete_forever</span>
-      </div>
-    `;
-    galeria.appendChild(card);
-  });
+  $('lista').replaceChildren(...visibles.map((p) => {
+    const i = proyectos.indexOf(p);
+    const n = p.imagenes.length;
+    const li = crear('li', { draggable: ordenable },
+      crear('div', { className: 'mini' }, foto(p.imagenes[0])),
+      crear('div', {}, crear('strong', { textContent: p.descripcion }), crear('small', { textContent: n === 1 ? '1 foto' : `${n} fotos` })),
+      crear('div', { className: 'botones' },
+        boton('Subir', `Subir ${p.descripcion}`, () => mover(i, i - 1), !ordenable || i === 0),
+        boton('Bajar', `Bajar ${p.descripcion}`, () => mover(i, i + 1), !ordenable || i === proyectos.length - 1),
+        boton('Editar', `Editar ${p.descripcion}`, () => abrirEditor(p)),
+        boton('Eliminar', `Eliminar ${p.descripcion}`, () => eliminar(p))));
+    li.ondragstart = () => { arrastrado = i; li.classList.add('arrastrando'); };
+    li.ondragend = () => { arrastrado = null; li.classList.remove('arrastrando'); };
+    li.ondragover = (e) => { if (arrastrado !== null) e.preventDefault(); };
+    li.ondrop = (e) => { e.preventDefault(); if (arrastrado !== null && arrastrado !== i) mover(arrastrado, i); };
+    return li;
+  }));
+  if (!visibles.length) $('lista').append(crear('li', { textContent: proyectos.length ? 'Ningún proyecto coincide.' : 'Todavía no hay proyectos.' }));
 }
 
+$('buscar').oninput = pintarLista;
 
-
-function filtrarProyectos() {
-  const texto = document.getElementById('buscador').value.toLowerCase();
-  const filtrados = proyectosGlobal.filter(p => p.descripcion.toLowerCase().includes(texto));
-  renderizarProyectos(filtrados);
+async function mover(desde, hasta) {
+  if (ocupado) return;
+  ocupado = true;
+  proyectos.splice(hasta, 0, proyectos.splice(desde, 1)[0]);
+  pintarLista();
+  avisar('Guardando el orden…');
+  const cambios = proyectos.map((p, orden) => ({ p, orden })).filter(({ p, orden }) => p.orden !== orden);
+  const respuestas = await Promise.all(cambios.map(({ p, orden }) => supabase.from('proyectos').update({ orden }).eq('id', p.id).select('id')));
+  ocupado = false;
+  if (respuestas.some((r) => r.error || !r.data.length)) {
+    await recargar();
+    return avisar('No se pudo guardar el orden. Probá de nuevo.', true);
+  }
+  cambios.forEach(({ p, orden }) => { p.orden = orden; });
+  avisar('Orden guardado.');
 }
 
-async function agregarProyecto() {
-  const descripcion = document.getElementById('descripcion').value.trim();
-  const descripcionLarga = document.getElementById('descripcionLarga').value.trim();
-  const fileInput = document.getElementById('imagen');
+async function eliminar(p) {
+  if (!confirm(`¿Eliminar "${p.descripcion}" y sus fotos? No se puede deshacer.`)) return;
+  const { data, error } = await supabase.from('proyectos').delete().eq('id', p.id).select('id');
+  if (error || !data.length) return avisar('No se pudo eliminar. Probá de nuevo.', true);
+  await borrarFotos(p.imagenes);
+  await recargar();
+  avisar('Proyecto eliminado.');
+}
 
-  if (!descripcion) {
-    alert('La descripción es obligatoria');
-    return;
-  }
+// ---------- Editor ----------
 
-  const imagenesUrls = [];
+function abrirEditor(p) {
+  editando = p;
+  fotos = (p?.imagenes || []).map((url) => ({ url }));
+  $('formulario').reset();
+  $('editorTitulo').textContent = p ? 'Editar proyecto' : 'Nuevo proyecto';
+  $('titulo').value = p?.descripcion || '';
+  $('texto').value = p?.descripcion_larga || '';
+  $('errorEditor').textContent = '';
+  pintarFotos();
+  $('editor').showModal();
+}
 
-  // Subir imágenes a Storage
-  for (const file of fileInput.files) {
-    const nombreArchivo = `${Date.now()}-${file.name}`;
+function pintarFotos() {
+  $('miniaturas').replaceChildren(...fotos.map((f, i) => crear('li', {},
+    crear('div', { className: 'mini' }, foto(f.url)),
+    crear('div', { className: 'botones' },
+      boton('Antes', `Adelantar foto ${i + 1}`, () => { fotos.splice(i - 1, 0, fotos.splice(i, 1)[0]); pintarFotos(); }, i === 0),
+      boton('Quitar', `Quitar foto ${i + 1}`, () => { fotos.splice(i, 1); pintarFotos(); })))));
+}
 
-    try {
-      const { error: uploadError } = await supabase.storage
-        .from('proyectos')
-        .upload(nombreArchivo, file);
+$('nuevo').onclick = () => abrirEditor(null);
+$('cancelar').onclick = () => $('editor').close();
+$('editor').addEventListener('cancel', (e) => { if (ocupado) e.preventDefault(); });
+$('archivos').onchange = () => {
+  fotos.push(...[...$('archivos').files].map((archivo) => ({ archivo, url: URL.createObjectURL(archivo) })));
+  $('archivos').value = '';
+  pintarFotos();
+};
 
-      if (uploadError) throw uploadError;
-
-      const { data } = supabase.storage
-        .from('proyectos')
-        .getPublicUrl(nombreArchivo);
-
-      imagenesUrls.push(data.publicUrl);
-    } catch (err) {
-      console.error('Error subiendo imagen:', err);
-      alert('Error subiendo imagen: ' + err.message);
-      return;
-    }
-  }
-
-  // Guardar en base de datos
+$('formulario').onsubmit = async (e) => {
+  e.preventDefault();
+  const titulo = $('titulo').value.trim();
+  if (!titulo) { $('errorEditor').textContent = 'Escribí un título.'; return; }
+  if (ocupado) return;
+  ocupado = true;
+  $('guardar').disabled = $('cancelar').disabled = true;
+  $('errorEditor').textContent = '';
+  const subidas = [];
   try {
-    const { error } = await supabase
-      .from('proyectos')
-      .insert({
-        descripcion,
-        descripcion_larga: descripcionLarga,
-        imagenes: imagenesUrls
-      });
-
-    if (error) throw error;
-
-    alert('✅ Proyecto guardado correctamente');
-    document.getElementById('formulario').reset();
-    limpiarVistaPreviaImagenes('previewImagenes');
-    cargarProyectosAdmin();
-  } catch (err) {
-    console.error('Error guardando proyecto:', err);
-    alert('Error guardando proyecto: ' + err.message);
-  }
-}
-
-async function eliminar(id) {
-  const pass = prompt('Para eliminar este proyecto, ingresa la contraseña de administrador:');
-  if (!pass) return;
-
-  if (pass !== '123') {
-    alert('Contraseña incorrecta');
-    return;
-  }
-
-  if (!confirm('¿Estás seguro de que quieres eliminar este proyecto? Esta acción no se puede deshacer.')) {
-    return;
-  }
-
-  try {
-    const { error } = await supabase
-      .from('proyectos')
-      .delete()
-      .eq('id', id);
-
-    if (error) throw error;
-
-    alert('✅ Proyecto eliminado');
-    cargarProyectosAdmin();
-  } catch (err) {
-    console.error('Error eliminando proyecto:', err);
-    alert('Error al eliminar: ' + err.message);
-  }
-}
-
-function verDetalle(id) {
-  window.location.href = `/proyecto.html?id=${id}`;
-}
-
-// Exponer funciones al window para que los onclick del HTML funcionen
-window.volverAlInicio = volverAlInicio;
-window.abrirEditor = abrirEditor;
-window.eliminar = eliminar;
-window.verDetalle = verDetalle;
-
-// ================== Editor ======================
-
-function abrirEditor(id) {
-  const proyecto = proyectosGlobal.find(p => p.id === id);
-  if (!proyecto) return;
-  proyectoEditando = proyecto;
-  document.getElementById('editTitulo').value = proyecto.descripcion || '';
-  document.getElementById('editDescripcion').value = proyecto.descripcion_larga || '';
-  mostrarImagenesEditor(proyecto.imagenes || []);
-  document.getElementById('editorProyecto').style.display = 'flex';
-}
-
-function mostrarImagenesEditor(imagenes) {
-  const cont = document.getElementById('editImagenes');
-  cont.innerHTML = '';
-  imagenes.forEach((url, idx) => {
-    const div = document.createElement('div');
-    div.style = "display:inline-block;position:relative;margin:5px;";
-    
-    const btnEliminar = document.createElement('span');
-    btnEliminar.style = "position:absolute;top:0;right:0;background:red;color:white;cursor:pointer;border-radius:50%;padding:2px 6px;";
-    btnEliminar.textContent = '×';
-    btnEliminar.addEventListener('click', () => eliminarImagenEditor(idx));
-    
-    const img = document.createElement('img');
-    img.src = url;
-    img.style = "width:60px;height:60px;object-fit:cover;border-radius:4px;";
-    
-    div.appendChild(img);
-    div.appendChild(btnEliminar);
-    cont.appendChild(div);
-  });
-}
-
-
-function eliminarImagenEditor(idx) {
-  proyectoEditando.imagenes.splice(idx, 1);
-  mostrarImagenesEditor(proyectoEditando.imagenes);
-}
-
-function cerrarEditor() {
-  proyectoEditando = null;
-  document.getElementById('editorProyecto').style.display = 'none';
-  limpiarVistaPreviaImagenes('previewEditImagenes');
-}
-
-// Exponer funciones al window para onclick del HTML
-window.cerrarEditor = cerrarEditor;
-window.guardarEdicionProyecto = guardarEdicionProyecto;
-window.eliminarImagenEditor = eliminarImagenEditor;
-
-async function guardarEdicionProyecto() {
-  const id = proyectoEditando.id;
-  const descripcion = document.getElementById('editTitulo').value.trim();
-  const descripcionLarga = document.getElementById('editDescripcion').value.trim();
-  let imagenes = [...proyectoEditando.imagenes];
-
-  // Subir nuevas imágenes a Storage
-  const nuevas = document.getElementById('editNuevasImagenes').files;
-  if (nuevas.length > 0) {
-    for (const file of nuevas) {
-      const nombreArchivo = `${Date.now()}-${file.name}`;
-      
-      try {
-        const { error: uploadError } = await supabase.storage
-          .from('proyectos')
-          .upload(nombreArchivo, file);
-
-        if (uploadError) throw uploadError;
-
-        const { data } = supabase.storage
-          .from('proyectos')
-          .getPublicUrl(nombreArchivo);
-
-        imagenes.push(data.publicUrl);
-      } catch (err) {
-        console.error('Error subiendo imagen:', err);
-        alert('Error subiendo imagen: ' + err.message);
-        return;
+    const imagenes = [];
+    for (const [i, f] of fotos.entries()) {
+      if (f.archivo) {
+        $('guardar').textContent = `Subiendo foto ${i + 1} de ${fotos.length}…`;
+        const url = await subirFoto(f.archivo);
+        subidas.push(url);
+        imagenes.push(url);
+      } else {
+        imagenes.push(f.url);
       }
     }
-  }
-
-  // Actualizar en Supabase
-  try {
-    const { error } = await supabase
-      .from('proyectos')
-      .update({
-        descripcion,
-        descripcion_larga: descripcionLarga,
-        imagenes: imagenes
-      })
-      .eq('id', id);
-
+    const fila = { descripcion: titulo, descripcion_larga: $('texto').value.trim(), imagenes };
+    const consulta = editando
+      ? supabase.from('proyectos').update({ ...fila, updated_at: new Date().toISOString() }).eq('id', editando.id)
+      : supabase.from('proyectos').insert({ ...fila, orden: Math.min(0, ...proyectos.map((p) => p.orden)) - 1 });
+    const { data, error } = await consulta.select('id');
     if (error) throw error;
-
-    alert('✅ Proyecto actualizado');
-    cerrarEditor();
-    cargarProyectosAdmin();
-  } catch (err) {
-    console.error('Error guardando proyecto:', err);
-    alert('Error al guardar: ' + err.message);
+    if (!data.length) throw new Error('La base no aceptó el cambio');
+    // Recién ahora es seguro borrar las fotos que se quitaron.
+    if (editando) await borrarFotos(editando.imagenes.filter((url) => !imagenes.includes(url)));
+    $('editor').close();
+    await recargar();
+    avisar('Proyecto guardado.');
+  } catch (error) {
+    console.error(error);
+    await borrarFotos(subidas);
+    $('errorEditor').textContent = error.mensaje || 'No se pudo guardar. Tus cambios siguen acá: probá de nuevo.';
+  } finally {
+    ocupado = false;
+    $('guardar').disabled = $('cancelar').disabled = false;
+    $('guardar').textContent = 'Guardar';
   }
-}
+};
 
-function configurarVistaPreviaImagenes(inputId, contenedorId) {
-  const input = document.getElementById(inputId);
-  if (!input) return;
+// ---------- Fotos ----------
 
-  input.addEventListener('change', () => {
-    mostrarVistaPreviaImagenes(input.files, contenedorId);
-  });
-}
-
-function mostrarVistaPreviaImagenes(files, contenedorId) {
-  const contenedor = document.getElementById(contenedorId);
-  if (!contenedor) return;
-
-  contenedor.innerHTML = '';
-  if (!files || files.length === 0) return;
-
-  Array.from(files).forEach((file) => {
-    const item = document.createElement('div');
-    item.className = 'preview-item';
-
-    const imagen = document.createElement('img');
-    imagen.alt = file.name;
-    imagen.src = URL.createObjectURL(file);
-    imagen.onload = () => URL.revokeObjectURL(imagen.src);
-
-    const nombre = document.createElement('span');
-    nombre.className = 'preview-nombre';
-    nombre.textContent = file.name;
-
-    item.appendChild(imagen);
-    item.appendChild(nombre);
-    contenedor.appendChild(item);
-  });
-}
-
-function limpiarVistaPreviaImagenes(contenedorId) {
-  const contenedor = document.getElementById(contenedorId);
-  if (contenedor) {
-    contenedor.innerHTML = '';
-  }
-}
-
-// ==================== DRAG & DROP ====================
-
-let draggedIndex = null;
-
-function handleDragStart(e) {
-  draggedIndex = e.target.closest('.card').getAttribute('data-index');
-  e.target.closest('.card').style.opacity = '0.5';
-}
-
-function handleDragOver(e) {
-  e.preventDefault();
-  e.dropEffect = 'move';
-}
-
-function handleDrop(e) {
-  e.preventDefault();
-  const targetIndex = e.target.closest('.card')?.getAttribute('data-index');
-  
-  if (targetIndex === null || draggedIndex === targetIndex) return;
-
-  // Reordenar array
-  const temp = proyectosGlobal[draggedIndex];
-  proyectosGlobal.splice(draggedIndex, 1);
-  proyectosGlobal.splice(targetIndex, 0, temp);
-
-  renderizarProyectos(proyectosGlobal);
-}
-
-function handleDragEnd(e) {
-  e.target.closest('.card').style.opacity = '1';
-}
-
-async function guardarOrdenProyectos() {
+async function achicar(archivo) {
+  let mapa;
   try {
-    // Actualizar cada proyecto con su nueva posición
-    for (let i = 0; i < proyectosGlobal.length; i++) {
-      const { error } = await supabase
-        .from('proyectos')
-        .update({ updated_at: new Date().toISOString() })
-        .eq('id', proyectosGlobal[i].id);
-
-      if (error) throw error;
-    }
-    alert('✅ Orden guardado');
-    cargarProyectosAdmin();
-  } catch (err) {
-    console.error('Error guardando orden:', err);
-    alert('Error al guardar orden: ' + err.message);
+    mapa = await createImageBitmap(archivo);
+  } catch {
+    throw Object.assign(new Error('Formato no soportado'), { mensaje: `No se puede leer "${archivo.name}". Usá JPG, PNG o WebP.` });
   }
+  const escala = Math.min(1, LADO_MAXIMO / Math.max(mapa.width, mapa.height));
+  const lienzo = crear('canvas', { width: Math.round(mapa.width * escala), height: Math.round(mapa.height * escala) });
+  lienzo.getContext('2d').drawImage(mapa, 0, 0, lienzo.width, lienzo.height);
+  mapa.close();
+  // Safari no genera WebP y devuelve PNG, por eso se usa el tipo real del resultado.
+  return new Promise((ok) => lienzo.toBlob(ok, 'image/webp', 0.82));
 }
 
-// ==================== LIGHTBOX ====================
-
-function verDetalleLightbox(imgSrc) {
-  document.getElementById('lightboxImg').src = imgSrc;
-  document.getElementById('lightbox').style.display = 'flex';
+async function subirFoto(archivo) {
+  let blob = await achicar(archivo);
+  if (blob.type !== 'image/webp') blob = archivo.size <= 5242880 && archivo.type === 'image/jpeg' ? archivo : blob;
+  const nombre = `${crypto.randomUUID()}.${blob.type.split('/')[1]}`;
+  const { error } = await supabase.storage.from(BUCKET).upload(nombre, blob, { contentType: blob.type, cacheControl: '31536000' });
+  if (error) throw error;
+  return supabase.storage.from(BUCKET).getPublicUrl(nombre).data.publicUrl;
 }
 
-function cerrarLightbox() {
-  document.getElementById('lightbox').style.display = 'none';
+async function borrarFotos(urls) {
+  const marca = `/object/public/${BUCKET}/`;
+  const nombres = urls.filter((u) => u.includes(marca)).map((u) => decodeURIComponent(u.split(marca)[1]));
+  if (!nombres.length) return;
+  const { error } = await supabase.storage.from(BUCKET).remove(nombres);
+  if (error) console.warn('Quedaron fotos sin borrar en Storage:', error);
 }
 
-// Exponer funciones al window
-window.cerrarLightbox = cerrarLightbox;
-window.verDetalleLightbox = verDetalleLightbox;
+await entrar();
